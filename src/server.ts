@@ -14,6 +14,7 @@ import { authRoutes } from './routes/auth.routes';
 import { accountRoutes } from './routes/account.routes';
 import { onboardingRoutes } from './routes/onboarding.routes';
 import { supportRoutes } from './routes/support.routes';
+import { appBootstrapRoutes } from './routes/app_bootstrap.routes';
 
 for (const p of [path.resolve(process.cwd(), '.env'), path.resolve(__dirname, '../.env')]) {
   if (fs.existsSync(p)) {
@@ -27,8 +28,13 @@ const PORT = parseInt(process.env.PORT || '4041', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const DATABASE_URL = process.env.DATABASE_URL || 'postgres://postgres:postgrespassword@localhost:5432/prep404';
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
-if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+if (IS_PROD && !process.env.JWT_SECRET) {
   throw new Error('JWT_SECRET must be configured in production');
+}
+if (IS_PROD && (process.env.SMS_PROVIDER || '').toLowerCase() === 'mock') {
+  throw new Error('SMS_PROVIDER cannot be set to mock in production');
 }
 const JWT_SECRET = process.env.JWT_SECRET || 'prep404_local_development_secret';
 
@@ -39,7 +45,22 @@ const getSslConfig = () => {
   if (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'true') {
     return { rejectUnauthorized: true };
   }
+  if (process.env.DATABASE_SSL_REJECT_UNAUTHORIZED === 'false') {
+    return { rejectUnauthorized: false };
+  }
+  if (IS_PROD && DATABASE_URL.includes('supabase.com')) {
+    return { rejectUnauthorized: true };
+  }
   return DATABASE_URL.includes('supabase.com') ? { rejectUnauthorized: false } : undefined;
+};
+
+const resolveTrustProxy = (): boolean | number => {
+  const raw = process.env.TRUST_PROXY;
+  if (!raw) return false;
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  const hops = parseInt(raw, 10);
+  return Number.isNaN(hops) ? false : hops;
 };
 
 export const db = new Pool({
@@ -58,7 +79,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     logger: true,
     genReqId: (req) => (req.headers['x-request-id'] as string) || crypto.randomUUID(),
     requestIdHeader: 'x-request-id',
-    trustProxy: true,
+    trustProxy: resolveTrustProxy(),
   });
 
   app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
@@ -83,7 +104,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(rateLimit, {
     max: parseInt(process.env.RATE_LIMIT_MAX || '600', 10),
     timeWindow: '1 minute',
-    allowList: ['127.0.0.1', '::1'],
+    allowList: IS_PROD ? [] : ['127.0.0.1', '::1'],
   });
 
   const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
@@ -116,6 +137,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(accountRoutes, routeOptions);
   await app.register(onboardingRoutes, routeOptions);
   await app.register(supportRoutes, routeOptions);
+  await app.register(appBootstrapRoutes, routeOptions);
 
   return app;
 }
